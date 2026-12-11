@@ -1,0 +1,185 @@
+name: Build Jarvis
+on: [push, workflow_dispatch]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create app files
+        run: |
+          mkdir -p src/main/java/com/jarvis
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'jarvis'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.jarvis'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.jarvis'
+                  minSdk 26
+                  targetSdk 35
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <queries>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+              </queries>
+              <application android:label="Jarvis"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/main/java/com/jarvis/MainActivity.java <<'EOF'
+          package com.jarvis;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.speech.RecognizerIntent;
+          import android.speech.tts.TextToSpeech;
+          import android.widget.*;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.Scanner;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          public class MainActivity extends Activity {
+              private TextToSpeech voice;
+              private TextView log;
+              private EditText key;
+              private SharedPreferences prefs;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  prefs = getSharedPreferences("jarvis", MODE_PRIVATE);
+                  voice = new TextToSpeech(this, status -> {});
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(48, 160, 48, 120);
+                  key = new EditText(this);
+                  key.setHint("Paste your Gemini API key");
+                  key.setSingleLine();
+                  key.setInputType(129); // hidden like a password
+                  key.setText(prefs.getString("key", ""));
+                  Button talk = new Button(this);
+                  talk.setText("Talk to Jarvis");
+                  talk.setOnClickListener(v -> listen());
+                  log = new TextView(this);
+                  log.setTextSize(18);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(log);
+                  root.addView(key);
+                  root.addView(talk);
+                  root.addView(scroll);
+                  setContentView(root);
+              }
+
+              private void listen() {
+                  prefs.edit().putString("key", key.getText().toString().trim()).apply();
+                  voice.stop();
+                  Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                          RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN");
+                  try {
+                      startActivityForResult(intent, 1);
+                  } catch (Exception e) {
+                      log.setText("No speech recognition found on this phone.");
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  if (request != 1 || result != RESULT_OK || data == null) return;
+                  String said = data.getStringArrayListExtra(
+                          RecognizerIntent.EXTRA_RESULTS).get(0);
+                  log.setText("You: " + said + "\n\nThinking...");
+                  String apiKey = prefs.getString("key", "");
+                  new Thread(() -> {
+                      String answer = ask(said, apiKey);
+                      runOnUiThread(() -> {
+                          log.setText("You: " + said + "\n\nJarvis: " + answer);
+                          voice.speak(answer, TextToSpeech.QUEUE_FLUSH, null, "reply");
+                      });
+                  }).start();
+              }
+
+              private String ask(String question, String apiKey) {
+                  try {
+                      URL url = new URL("https://generativelanguage.googleapis.com/v1beta/"
+                              + "models/gemini-3.8-flash:generateContent");
+                      HttpURLConnection http = (HttpURLConnection) url.openConnection();
+                      http.setRequestMethod("POST");
+                      http.setRequestProperty("Content-Type", "application/json");
+                      http.setRequestProperty("x-goog-api-key", apiKey);
+                      http.setConnectTimeout(15000);
+                      http.setReadTimeout(30000);
+                      http.setDoOutput(true);
+                      String prompt = "You are Jarvis, a voice assistant. Answer in short "
+                              + "plain sentences. User: " + question;
+                      JSONObject part = new JSONObject().put("text", prompt);
+                      JSONObject content = new JSONObject()
+                              .put("parts", new JSONArray().put(part));
+                      JSONObject body = new JSONObject()
+                              .put("contents", new JSONArray().put(content));
+                      try (OutputStream out = http.getOutputStream()) {
+                          out.write(body.toString().getBytes("UTF-8"));
+                      }
+                      if (http.getResponseCode() != 200) {
+                          return "The AI service returned error " + http.getResponseCode();
+                      }
+                      String text = new Scanner(http.getInputStream(), "UTF-8")
+                              .useDelimiter("\\A").next();
+                      return new JSONObject(text).getJSONArray("candidates")
+                              .getJSONObject(0).getJSONObject("content")
+                              .getJSONArray("parts").getJSONObject(0).getString("text");
+                  } catch (Exception e) {
+                      return "I could not connect. " + e.getClass().getSimpleName();
+                  }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  voice.shutdown();
+                  super.onDestroy();
+              }
+          }
+          EOF
+      - name: Build APK
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-apk
+          path: build/outputs/apk/debug/*.apk
